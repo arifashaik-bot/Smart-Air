@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<!--
+  Smart-Air Delhi dashboard.
+  Served by app.py at "/"; all data comes from /api/dashboard and /api/alerts.
+  Libraries (CDN): Tailwind CSS (styling), Leaflet (map), Chart.js (graph).
+-->
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Smart-Air Delhi</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+  <style>
+    /* Dark popups to match the slate theme */
+    .leaflet-popup-content-wrapper, .leaflet-popup-tip { background: #1e293b; color: #e2e8f0; }
+  </style>
+</head>
+
+<body class="bg-slate-950 text-slate-200 min-h-screen">
+  <div class="max-w-7xl mx-auto p-4 md:p-6 space-y-4">
+
+    <!-- Header + role selector -->
+    <header class="flex flex-col md:flex-row md:items-center justify-between gap-3">
+      <div>
+        <h1 class="text-2xl font-semibold text-white">Smart-Air Delhi</h1>
+        <p class="text-sm text-slate-400" id="range">Loading data…</p>
+      </div>
+      <label class="flex items-center gap-2 text-sm">
+        <span class="text-slate-400">I am a</span>
+        <select id="role" class="bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 focus:outline-none focus:ring-2 focus:ring-emerald-500"></select>
+      </label>
+    </header>
+
+    <!-- Summary cards -->
+    <section class="grid grid-cols-2 lg:grid-cols-4 gap-4">
+      <div class="bg-slate-900 border border-slate-800 rounded-xl p-4">
+        <p class="text-xs uppercase text-slate-400">Current AQI</p>
+        <p class="text-3xl font-bold" id="currentAqi">–</p>
+        <p class="text-sm" id="currentCat"></p>
+      </div>
+      <div class="bg-slate-900 border border-slate-800 rounded-xl p-4">
+        <p class="text-xs uppercase text-slate-400">Model accuracy</p>
+        <p class="text-3xl font-bold text-sky-400" id="accuracy">–</p>
+        <p class="text-sm text-slate-400">Predicted vs actual (test set)</p>
+      </div>
+      <div class="bg-slate-900 border border-slate-800 rounded-xl p-4">
+        <p class="text-xs uppercase text-slate-400">Safest outdoor window</p>
+        <p class="text-3xl font-bold text-emerald-400" id="safeWindow">–</p>
+        <p class="text-sm text-slate-400" id="safeNote"></p>
+      </div>
+      <div class="bg-slate-900 border border-slate-800 rounded-xl p-4">
+        <p class="text-xs uppercase text-slate-400">3-day forecast</p>
+        <div class="flex justify-between mt-2" id="forecast"></div>
+      </div>
+    </section>
+
+    <!-- Map + alerts -->
+    <section class="grid lg:grid-cols-3 gap-4">
+      <div class="lg:col-span-2 bg-slate-900 border border-slate-800 rounded-xl p-4">
+        <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+          <h2 class="font-semibold text-white">Hotspots &amp; cleaner commute</h2>
+          <div class="text-xs text-slate-400 flex gap-4">
+            <span><span class="inline-block w-4 h-1 bg-red-500 align-middle mr-1"></span>Polluted route <b id="redAqi"></b></span>
+            <span><span class="inline-block w-4 h-1 bg-emerald-500 align-middle mr-1"></span>Cleaner route <b id="greenAqi"></b></span>
+          </div>
+        </div>
+        <div id="map" class="h-[420px] rounded-lg"></div>
+      </div>
+
+      <div class="bg-slate-900 border border-slate-800 rounded-xl p-4">
+        <h2 class="font-semibold text-white mb-1">Alerts for <span id="roleName"></span></h2>
+        <p class="text-sm mb-3" id="alertLevel"></p>
+        <ul id="alerts" class="space-y-2 text-sm"></ul>
+      </div>
+    </section>
+
+    <!-- Chart -->
+    <section class="bg-slate-900 border border-slate-800 rounded-xl p-4">
+      <h2 class="font-semibold text-white mb-3">Predicted vs actual AQI</h2>
+      <div class="h-72"><canvas id="chart"></canvas></div>
+    </section>
+  </div>
+
+  <script>
+    // ---- AQI colour scale (Indian CPCB bands) ----
+    function aqiColor(aqi) {
+      if (aqi <= 50) return "#22c55e";   // Good
+      if (aqi <= 100) return "#84cc16";  // Satisfactory
+      if (aqi <= 200) return "#eab308";  // Moderate
+      if (aqi <= 300) return "#f97316";  // Poor
+      if (aqi <= 400) return "#ef4444";  // Very Poor
+      return "#a21caf";                  // Severe
+    }
+
+    // ---- Map: hotspots + red/green commute routes ----
+    function drawMap(hotspots, routes) {
+      const map = L.map("map").setView([28.6139, 77.2090], 11);
+      L.tileLayer("https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png", {
+        attribution: "&copy; OpenStreetMap &copy; CARTO",
+      }).addTo(map);
+
+      // One clickable circle per station, sized and coloured by AQI
+      hotspots.forEach((s) => {
+        L.circleMarker([s.lat, s.lon], {
+          radius: 6 + Math.min(s.aqi, 500) / 40,
+          color: aqiColor(s.aqi), fillColor: aqiColor(s.aqi), fillOpacity: 0.6, weight: 1,
+        }).addTo(map).bindPopup(`
+          <b>${s.station}</b><br>
+          AQI <b style="color:${aqiColor(s.aqi)}">${Math.round(s.aqi)}</b> (${s.category})<br>
+          ${s.pm25 != null ? `PM2.5: ${s.pm25} µg/m³<br>` : ""}
+          ${s.pm10 != null ? `PM10: ${s.pm10} µg/m³<br>` : ""}
+          ${s.temp != null ? `Temp: ${s.temp} °C<br>` : ""}
+          ${s.humidity != null ? `Humidity: ${s.humidity}%<br>` : ""}
+          ${s.wind != null ? `Wind: ${s.wind}` : ""}`);
+      });
+
+      // Commute lines: red passes the worst hotspots, green the cleanest
+      L.polyline(routes.red.path, { color: "#ef4444", weight: 5, opacity: 0.8, dashArray: "8 6" })
+        .addTo(map).bindPopup(`Polluted route via ${routes.red.via.join(", ")}<br>Avg AQI ${routes.red.avg_aqi}`);
+      L.polyline(routes.green.path, { color: "#10b981", weight: 5, opacity: 0.9 })
+        .addTo(map).bindPopup(`Cleaner route via ${routes.green.via.join(", ")}<br>Avg AQI ${routes.green.avg_aqi}`);
+      [routes.start, routes.end].forEach((p) =>
+        L.marker([p.lat, p.lon]).addTo(map).bindTooltip(p.name, { permanent: true, direction: "top" })
+      );
+
+      document.getElementById("redAqi").textContent = `(AQI ${routes.red.avg_aqi})`;
+      document.getElementById("greenAqi").textContent = `(AQI ${routes.green.avg_aqi})`;
+    }
+
+    // ---- Chart: actual (test days) vs predicted (+ 3 forecast days) ----
+    function drawChart(chart) {
+      new Chart(document.getElementById("chart"), {
+        type: "line",
+        data: {
+          labels: chart.labels,
+          datasets: [
+            { label: "Actual", data: chart.actual, borderColor: "#38bdf8", tension: 0.3, pointRadius: 2 },
+            { label: "Predicted", data: chart.predicted, borderColor: "#f472b6", borderDash: [6, 4], tension: 0.3, pointRadius: 2 },
+          ],
+        },
+        options: {
+          maintainAspectRatio: false,
+          interaction: { mode: "index", intersect: false },
+          plugins: { legend: { labels: { color: "#cbd5e1" } } },
+          scales: {
+            x: { ticks: { color: "#94a3b8", maxTicksLimit: 10 }, grid: { color: "#1e293b" } },
+            y: { ticks: { color: "#94a3b8" }, grid: { color: "#1e293b" } },
+          },
+        },
+      });
+    }
+
+    // ---- Role alerts (re-fetched whenever the dropdown changes) ----
+    async function loadAlerts(role) {
+      const res = await (await fetch(`/api/alerts?role=${encodeURIComponent(role)}`)).json();
+      const levelText = { low: "Low risk", mid: "Elevated risk", high: "High risk" }[res.level];
+      document.getElementById("roleName").textContent = role;
+      document.getElementById("alertLevel").innerHTML =
+        `<span style="color:${aqiColor(res.aqi)}">${levelText}</span> · peak AQI ${res.aqi} (${res.category}) over next 3 days`;
+      document.getElementById("alerts").innerHTML = res.alerts
+        .map((a) => `<li class="bg-slate-800 rounded-lg px-3 py-2 border-l-4" style="border-color:${aqiColor(res.aqi)}">${a}</li>`)
+        .join("");
+    }
+
+    // ---- Boot: fetch dashboard data once and render everything ----
+    async function init() {
+      const d = await (await fetch("/api/dashboard")).json();
+
+      document.getElementById("range").textContent = `Data: ${d.data_range[0]} → ${d.data_range[1]} · ${d.hotspots.length} stations`;
+      const cur = document.getElementById("currentAqi");
+      cur.textContent = d.current_aqi;
+      cur.style.color = aqiColor(d.current_aqi);
+      document.getElementById("currentCat").textContent = d.current_category;
+      document.getElementById("accuracy").textContent = `${d.accuracy}%`;
+
+      const w = d.safest_window;
+      document.getElementById("safeWindow").textContent = `${w.start}–${w.end}`;
+      document.getElementById("safeNote").textContent = w.avg_aqi ? `Avg AQI ${w.avg_aqi} · ${w.source}` : w.source;
+
+      document.getElementById("forecast").innerHTML = d.forecast.map((f) => `
+        <div class="text-center">
+          <p class="text-xs text-slate-400">${new Date(f.date).toLocaleDateString("en-IN", { weekday: "short" })}</p>
+          <p class="text-xl font-bold" style="color:${aqiColor(f.aqi)}">${f.aqi}</p>
+          <p class="text-[10px] text-slate-500">${f.category}</p>
+        </div>`).join("");
+
+      const select = document.getElementById("role");
+      select.innerHTML = d.roles.map((r) => `<option>${r}</option>`).join("");
+      select.addEventListener("change", () => loadAlerts(select.value));
+
+      drawMap(d.hotspots, d.routes);
+      drawChart(d.chart);
+      loadAlerts(select.value);
+    }
+
+    init().catch((err) => {
+      document.getElementById("range").textContent = "Could not load data — is app.py running? " + err;
+    });
+  </script>
+</body>
+</html>
