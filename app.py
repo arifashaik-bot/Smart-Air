@@ -14,6 +14,7 @@ serves everything the dashboard (index.html) needs from one JSON endpoint.
 import re
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
@@ -32,6 +33,7 @@ FORECAST_DAYS = 3   # how many days ahead we forecast
 # e.g. "PM2.5 (µg/m³)" -> "pm25gm3" starts with "pm25".
 COLUMN_ALIASES = {
     "date": ["datetime", "date", "timestamp", "time", "day"],
+    "clock": ["timeist", "time", "hour"],  # optional separate time-of-day column
     "station": ["station", "stationname", "location", "site", "area", "city"],
     "lat": ["latitude", "lat"],
     "lon": ["longitude", "lon", "lng", "long"],
@@ -84,11 +86,24 @@ def load_data() -> pd.DataFrame:
     if "aqi" not in df or "date" not in df:
         raise ValueError(f"CSV needs at least a date and an AQI column. Found: {list(df.columns)}")
 
-    df["date"] = pd.to_datetime(df["date"], errors="coerce", dayfirst=False)
+    # The Kaggle file stores date (DD/MM/YYYY) and time (H:MM) in separate
+    # columns, so join them before parsing. dayfirst=True reads 05/01 as 5 Jan.
+    if "clock" in df:
+        df["date"] = df["date"].astype(str) + " " + df["clock"].astype(str)
+    df["date"] = pd.to_datetime(df["date"], errors="coerce", dayfirst=True)
     for col in ["lat", "lon", "aqi", "pm25", "pm10", "temp", "humidity", "wind"]:
         if col in df:
             df[col] = pd.to_numeric(df[col], errors="coerce")
     df = df.dropna(subset=["date", "aqi"]).sort_values("date")
+
+    # Some APIs report AQI as a 1–5 level instead of the Indian 0–500 scale.
+    # If so, rebuild the CPCB AQI from PM2.5 / PM10 (max of the sub-indices).
+    if df["aqi"].max() <= 10 and "pm25" in df:
+        scale = [0, 50, 100, 200, 300, 400, 500]
+        aqi = np.interp(df["pm25"].fillna(0), [0, 30, 60, 90, 120, 250, 500], scale)
+        if "pm10" in df:
+            aqi = np.maximum(aqi, np.interp(df["pm10"].fillna(0), [0, 50, 100, 250, 350, 430, 600], scale))
+        df["aqi"] = aqi
 
     if "station" not in df:
         df["station"] = "Delhi"
@@ -179,7 +194,7 @@ def station_hotspots(df: pd.DataFrame) -> list:
     spots = []
     for _, row in grouped.sort_values("aqi", ascending=False).iterrows():
         spot = {"station": row["station"], "category": aqi_category(row["aqi"])}
-        spot.update({c: round(float(row[c]), 1) for c in cols if pd.notna(row[c])})
+        spot.update({c: round(float(row[c]), 4 if c in ("lat", "lon") else 1) for c in cols if pd.notna(row[c])})
         spots.append(spot)
     return spots
 
